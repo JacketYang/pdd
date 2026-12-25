@@ -19,12 +19,13 @@
 ```bat
 git clone https://github.com/JacketYang/pdd.git
 cd pdd
-git checkout arena/0b72a7a0-pdd
 start.bat
 ```
 
 `start.bat` 第一次会自动 `npm install`（约 1 分钟），以后直接进菜单。
-以后更新代码：`git pull`，再双击 `start.bat`。
+
+以后更新代码：在 `pdd` 目录里执行 `git pull`（默认就在 `main` 分支，每次改动合并后会进 `main`），再双击 `start.bat`。
+查看当前代码版本：`git log --oneline -1`。
 
 ## 菜单说明
 
