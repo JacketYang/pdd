@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { BrowserContext } from 'playwright';
+import type { BrowserContext, Page } from 'playwright';
 import { analyze1688, countImgTags, printAnalysis, verdictOf, type AlibabaAnalysis, type DomImage, type SniffedItem, type V0Verdict } from '../lib/alibaba1688';
 import { launchProfile } from '../lib/browser';
 import { DIR, stamp } from '../lib/paths';
@@ -32,6 +32,9 @@ export interface PageInfo {
   loadedImages: number;
   apiCount: number;
   apiErrors: string[];
+  /** 序列化后 ≥30KB 的 window 全局变量及大小（window.context 是 1688 页面的 SSR 数据） */
+  windowGlobals: Record<string, number>;
+  contextBytes: number | null;
 }
 
 export interface V0Report {
@@ -49,6 +52,8 @@ interface BodyFile {
   version: 2;
   offerId: string;
   createdAt: string;
+  /** window.context 等 SSR 数据（JSON 可序列化时） */
+  globals?: Record<string, unknown>;
   items: Array<{
     n: number;
     url: string;
@@ -70,12 +75,13 @@ function redactBody(text: string | undefined): BodyFile['items'][number]['body']
   return { text };
 }
 
-function writeBodies(offerId: string, items: SniffedItem[]): string {
+function writeBodies(offerId: string, items: SniffedItem[], globals: Record<string, unknown>): string {
   const file: BodyFile = {
     kind: 'v0-1688-bodies',
     version: 2,
     offerId,
     createdAt: new Date().toISOString(),
+    globals,
     items: items.map((it, n) => ({
       n,
       url: it.url,
@@ -97,6 +103,72 @@ interface ProbeResult {
   items: SniffedItem[];
   html: string | null;
   domImages: DomImage[];
+  context: unknown;
+  priceTexts: string[];
+}
+
+interface PageData {
+  context?: string;
+  globals: Record<string, string>;
+  globalsRaw: Record<string, number>;
+  priceTexts: string[];
+}
+
+/** 一步步滚到底，触发懒加载（详情区、推荐区都是滚到才请求） */
+async function scrollToBottom(page: Page): Promise<void> {
+  for (let i = 0; i < 30; i++) {
+    const done = await page
+      .evaluate(() => {
+        window.scrollBy(0, 900);
+        return window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 50;
+      })
+      .catch(() => true);
+    await sleep(300);
+    if (done) break;
+  }
+  await sleep(2000);
+}
+
+/** 取 window.context（1688 页面 SSR 数据）+ 其它大全局变量 + 页面价格文字 */
+async function collectPageData(page: Page): Promise<PageData> {
+  return page
+    .evaluate((): PageData => {
+      const out: PageData = { globals: {}, globalsRaw: {}, priceTexts: [] };
+      const w = window as unknown as Record<string, unknown>;
+      const big: Array<[string, unknown]> = [];
+      try {
+        const c = JSON.stringify(w.context);
+        if (c) out.context = c.length > 16 * 1024 * 1024 ? c.slice(0, 16 * 1024 * 1024) : c;
+      } catch {
+        out.context = undefined;
+      }
+      for (const k of Object.getOwnPropertyNames(w)) {
+        if (k === 'context') continue;
+        let v: unknown;
+        try {
+          v = w[k];
+        } catch {
+          continue;
+        }
+        if (!v || typeof v !== 'object') continue;
+        if (v instanceof Node) continue;
+        try {
+          const s = JSON.stringify(v);
+          if (s && s.length >= 30000) out.globalsRaw[k] = s.length;
+          if (s && s.length >= 30000 && big.length < 5) big.push([k, JSON.parse(s)]);
+        } catch {
+          /* 不可序列化 / 循环引用，跳过 */
+        }
+      }
+      for (const [k, v] of big) out.globals[k] = JSON.stringify(v).slice(0, 8 * 1024 * 1024);
+      for (const el of Array.from(document.querySelectorAll('[class*="price"],[class*="Price"]'))) {
+        const t = (el.textContent ?? '').replace(/\s+/g, ' ').trim();
+        if (t && t.length <= 60) out.priceTexts.push(t);
+      }
+      out.priceTexts = [...new Set(out.priceTexts)].slice(0, 40);
+      return out;
+    })
+    .catch((): PageData => ({ globals: {}, globalsRaw: {}, priceTexts: [] }));
 }
 
 async function probePage(ctx: BrowserContext, url: string): Promise<ProbeResult> {
@@ -108,13 +180,13 @@ async function probePage(ctx: BrowserContext, url: string): Promise<ProbeResult>
     return null;
   });
   await sleep(5000);
-  // 滚两下触发懒加载（主图轮播、详情区）
+  // 滚两下触发懒加载（主图轮播），再一路滚到底触发详情区
   await page.mouse.wheel(0, 1200).catch(() => undefined);
   await sleep(1500);
-  await page.mouse.wheel(0, 3000).catch(() => undefined);
-  await sleep(2500);
+  await scrollToBottom(page);
   const title = await page.title().catch(() => '');
   const finalUrl = page.url();
+  const pageData = await collectPageData(page);
   await sniff.flush();
   sniff.detach();
 
@@ -163,13 +235,24 @@ async function probePage(ctx: BrowserContext, url: string): Promise<ProbeResult>
     fs.mkdirSync(DIR.html, { recursive: true });
     htmlFile = path.join(DIR.html, `${stamp()}-pc-${offerId}.html`);
     fs.writeFileSync(htmlFile, html);
+    // window.context 序列化失败（循环引用等）时，退而保存它的原始 <script> 文本
+    if (pageData.context === undefined) {
+      const m = /<script[^>]*>\s*window\.contextPath[\s\S]*?<\/script>/i.exec(html);
+      if (m) fs.writeFileSync(path.join(DIR.html, `${stamp()}-pc-${offerId}-context.js`), m[0]);
+    }
   } catch {
     html = null;
   }
   await page.close().catch(() => undefined);
 
   const items: SniffedItem[] = sniff.items;
-  const bodyFile = writeBodies(offerId, items);
+  const context = pageData.context ? tryParseJson(pageData.context) : undefined;
+  const globals: Record<string, unknown> = { ...(context !== undefined ? { context } : {}) };
+  for (const [k, v] of Object.entries(pageData.globals)) {
+    const parsed = tryParseJson(v);
+    if (parsed !== undefined) globals[k] = parsed;
+  }
+  const bodyFile = writeBodies(offerId, items, globals);
   const info: PageInfo = {
     inputUrl: url,
     offerId,
@@ -184,8 +267,10 @@ async function probePage(ctx: BrowserContext, url: string): Promise<ProbeResult>
     loadedImages: sniff.imageUrls.length,
     apiCount: items.length,
     apiErrors: items.filter((i) => i.error).map((i) => `${i.url.slice(0, 80)}: ${i.error}`),
+    windowGlobals: pageData.globalsRaw,
+    contextBytes: pageData.context?.length ?? null,
   };
-  return { page: info, items, html, domImages };
+  return { page: info, items, html, domImages, context, priceTexts: pageData.priceTexts };
 }
 
 function printPage(p: PageInfo): void {
@@ -194,6 +279,7 @@ function printPage(p: PageInfo): void {
   say(`      接口 ${p.apiCount} 个，加载图片 ${p.loadedImages} 张，iframe ${p.iframes.length} 个${p.apiErrors.length ? `，读取失败 ${p.apiErrors.length} 个` : ''}`);
   for (const f of p.iframes) say(`      iframe: ${f.url.replace(/^https?:\/\//, '').slice(0, 90)}  ${formatBytes(f.htmlBytes)}  <img×${f.imgTags}`);
   say(`      截图: ${p.screenshot ? path.basename(p.screenshot) : '(失败)'}   HTML: ${p.htmlFile ? path.basename(p.htmlFile) : '(失败)'}`);
+  say(`      window.context: ${p.contextBytes ? formatBytes(p.contextBytes) : '(取不到)'}${Object.keys(p.windowGlobals).length ? `   其它大全局变量: ${Object.entries(p.windowGlobals).map(([k, v]) => `${k}(${formatBytes(v)})`).join(', ')}` : ''}`);
   say(`      接口正文（本地）: ${path.basename(p.bodyFile!)}`);
 }
 
@@ -235,7 +321,7 @@ export async function v0Probe(): Promise<void> {
     for (const url of picked) {
       say(`\n打开 ${url}  （等 12 秒让接口和图片加载完）`);
       const r = await probePage(ctx, url);
-      const analysis = analyze1688(r.items, r.html, r.page.offerId, r.domImages);
+      const analysis = analyze1688(r.items, r.html, r.page.offerId, r.domImages, { context: r.context, priceTexts: r.priceTexts });
       offers.push({ page: r.page, analysis, verdict: verdictOf(analysis) });
     }
 

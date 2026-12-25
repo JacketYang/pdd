@@ -90,7 +90,11 @@
 - **输入**：URL / offerId 列表粘贴；CSV 导入（一列 URL 或 offerId）。
 - **取数**：Playwright 打开 PC 详情页，拦截页面自己发出的 mtop 接口响应（`h5api.m.1688.com`，JSONP）。
   V0 第一轮（2026-12-25）已排除：页面全局变量（`__STACK__` 等无商品数据）、wap 页（`m.1688.com` 桌面 UA 下直接跳回 PC）。
-  已确认 SKU/价格来自 `mtop.1688.wosc.queryOfferSkuSelectorModel`；主图/详情图/类目的接口待 V0 第二轮定位。
+  已确认 SKU/价格来自 `mtop.1688.wosc.queryOfferSkuSelectorModel`。
+  第二轮（2026-12-25）已确认：主图 = `skuSelectorModel.mainImageList[].fullPathImageURI`（全尺寸）；规格维度 `skuProps[].prop` / `value[].{name,imageUrl}`；
+  SKU 有两套价：`skuInfoMap[].price`（代发/单件价，`offerPCConsignInfoService.priceInfoList` 用的也是它）与 `multiPrice`（混批/批发价，页面主价 `tradeModel.priceDisplay`）；
+  运费 `freightInfo.{deliveryFee=TEMPLATED,totalCost,unitWeight,skuWeight}`；起批量 `tradeModel.beginAmount`，混批 `mixModel.mixAmount`。
+  HTML 内嵌的 `window.context`（SSR 数据，含 `leafCategoryName`）疑似还带类目 ID 路径与详情描述，待第三轮确认。
 - **落库**：原始 JSON 存 `products.raw_json`，解析器版本化（`parser_version`），规则变了可重解析、不重采。
 - **节奏**：1688 登录态 + 每商品间隔 3–8s；遇到滑块暂停提醒。
 - **输出 `Product JSON`**：标题、1688 类目（ID + 名称路径）、主图列表、SKU（规格维度/值、skuId、价格、可售量、SKU 图）、阶梯价档位、起批量、运费类型（包邮/模板）、详情图列表、属性。

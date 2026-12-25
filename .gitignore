@@ -5,3 +5,6 @@ dist/
 .DS_Store
 Thumbs.db
 data/
+
+# 本地打包的发布包
+*.zip
