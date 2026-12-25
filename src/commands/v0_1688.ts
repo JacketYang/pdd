@@ -1,145 +1,105 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Page } from 'playwright';
+import type { BrowserContext } from 'playwright';
+import { analyze1688, countImgTags, printAnalysis, verdictOf, type AlibabaAnalysis, type DomImage, type SniffedItem, type V0Verdict } from '../lib/alibaba1688';
 import { launchProfile } from '../lib/browser';
-import { findKeyPaths } from '../lib/jsonwalk';
 import { DIR, stamp } from '../lib/paths';
 import { log, rule, say } from '../lib/log';
 import { askLines, pause } from '../lib/prompts';
 import { ensureProfile } from '../lib/profiles';
+import { redactJson } from '../lib/redact';
 import { writeCapture, writeReport } from '../lib/report';
-import { attachApiSniffer, type Sniffed } from '../lib/sniff';
-import { formatBytes, parseOfferId, sleep, topKeys, tryParseJson } from '../lib/util';
+import { attachApiSniffer } from '../lib/sniff';
+import { formatBytes, parseOfferId, sleep, tryParseJson } from '../lib/util';
 
 const HOME = 'https://www.1688.com/';
 const API_HOSTS = /1688\.com|alicdn\.com|taobao\.com/;
 const JSONP_HOSTS = /h5api\.m\.(1688|taobao)\.com/;
 
-/** 想在数据里定位的字段 → 键名正则 */
-const PATTERNS: Record<string, RegExp> = {
-  offerId: /^(offerId|offerID|offer|itemId|id)$/i,
-  title: /^(subject|title|offerTitle|goodsName|name)$/i,
-  sku: /^(sku|skus|skuInfo|skuInfoList|skuInfoMap|skuList|skuModel|skuProps|skuPropList|skuProperty|saleProp|salePropList)$/i,
-  price: /price/i,
-  tier: /priceRange|priceRanges|tier|beginAmount|minOrderQuantity|mixAmount|saleRange|amountConsistency/i,
-  image: /^(imageList|images|image|img|imgs|mainImage|imageUrls|pic|pics|carousel|whiteImage|skuImage|imageUrl|thumbUrl|imageUrlList)$/i,
-  detail: /detail|desc|description/i,
-  freight: /freight|shipping|postage|sendGoods|unitWeight/i,
-  category: /category|catName|catID|categoryId/i,
-  stock: /canBookCount|amount|quantity|stock|inventory|supplyQuantity/i,
-};
-
-export interface ApiSummary {
-  url: string;
-  status: number;
-  contentType: string;
-  size?: number;
-  topKeys: string[];
-  keyPaths: Record<string, string[]>;
-  error?: string;
-}
-
-export interface PageProbe {
+export interface PageInfo {
   inputUrl: string;
-  offerId: string | null;
+  offerId: string;
   finalUrl: string;
   title: string;
   status: number | null;
   looksLikeCaptcha: boolean;
   screenshot: string | null;
   htmlFile: string | null;
-  globals: Record<string, number>;
-  dumps: Record<string, { file: string; bytes: number; topKeys: string[]; keyPaths: Record<string, string[]> } | { error: string }>;
-  api: ApiSummary[];
+  /** 完整接口正文落盘文件（本地，脱敏） */
+  bodyFile: string | null;
+  iframes: Array<{ url: string; htmlBytes: number; imgTags: number; file?: string }>;
+  /** 页面实际加载的图片数（resourceType=image） */
+  loadedImages: number;
+  apiCount: number;
+  apiErrors: string[];
 }
 
 export interface V0Report {
   kind: 'v0-1688';
-  version: 1;
+  version: 2;
   createdAt: string;
   profile: string;
-  pc: PageProbe[];
-  wap: PageProbe[];
-  verdict: {
-    pcGlobalsWithData: string[];
-    pcApiWithData: string[];
-    wapApiWithData: string[];
-    found: Record<string, boolean>;
-    notes: string[];
-  };
+  offers: Array<{ page: PageInfo; analysis: AlibabaAnalysis; verdict: V0Verdict }>;
+  notes: string[];
 }
 
-function summarizeApi(items: Sniffed[]): ApiSummary[] {
-  return items.map((it) => {
-    const parsed = it.text ? tryParseJson(it.text) : undefined;
-    const keyPaths = parsed === undefined ? {} : findKeyPaths(parsed, PATTERNS, { maxHits: 12, maxNodes: 200000 });
-    return {
+/** 完整正文文件（captures/，本地用；发诊断包时会带上，已脱敏） */
+interface BodyFile {
+  kind: 'v0-1688-bodies';
+  version: 2;
+  offerId: string;
+  createdAt: string;
+  items: Array<{
+    n: number;
+    url: string;
+    method?: string;
+    postData?: string;
+    status?: number;
+    contentType?: string;
+    resourceType: string;
+    size?: number;
+    error?: string;
+    body: { json: unknown } | { text: string } | null;
+  }>;
+}
+
+function redactBody(text: string | undefined): BodyFile['items'][number]['body'] {
+  if (!text) return null;
+  const json = tryParseJson(text);
+  if (json !== undefined) return { json: redactJson(json, { full: true, identities: true }) };
+  return { text };
+}
+
+function writeBodies(offerId: string, items: SniffedItem[]): string {
+  const file: BodyFile = {
+    kind: 'v0-1688-bodies',
+    version: 2,
+    offerId,
+    createdAt: new Date().toISOString(),
+    items: items.map((it, n) => ({
+      n,
       url: it.url,
+      method: it.method,
+      postData: it.postData,
       status: it.status,
       contentType: it.contentType,
+      resourceType: it.resourceType ?? 'xhr',
       size: it.size,
-      topKeys: parsed === undefined ? [] : topKeys(parsed),
-      keyPaths,
       error: it.error,
-    };
-  });
+      body: redactBody(it.text),
+    })),
+  };
+  return writeCapture(`v0-bodies-${offerId}`, file);
 }
 
-/** 把页面上可能带商品数据的全局变量找出来并落盘 */
-async function dumpGlobals(page: Page, offerId: string): Promise<{ globals: Record<string, number>; dumps: PageProbe['dumps'] }> {
-  const globals = await page
-    .evaluate(() => {
-      const out: Record<string, number> = {};
-      for (const k of Object.getOwnPropertyNames(window)) {
-        if (!/^__|data|init|INIT|Data|State|state|config|Config/.test(k)) continue;
-        try {
-          const s = JSON.stringify((window as unknown as Record<string, unknown>)[k]);
-          if (s) out[k] = s.length;
-        } catch {
-          out[k] = -1; // 循环引用 / 不可序列化
-        }
-      }
-      return out;
-    })
-    .catch(() => ({}) as Record<string, number>);
-
-  const dumps: PageProbe['dumps'] = {};
-  for (const [k, size] of Object.entries(globals)) {
-    if (size < 2000) continue;
-    if (size > 80 * 1024 * 1024) {
-      dumps[k] = { error: `too large (${formatBytes(size)})` };
-      continue;
-    }
-    try {
-      const s = await page.evaluate((key: string) => {
-        try {
-          return 'OK:' + JSON.stringify((window as unknown as Record<string, unknown>)[key]);
-        } catch (e) {
-          return 'ERR:' + String(e);
-        }
-      }, k);
-      if (s.startsWith('ERR:')) {
-        dumps[k] = { error: s.slice(4) };
-        continue;
-      }
-      const text = s.slice(3);
-      const file = path.join(DIR.captures, `v0-${offerId}-${k.replace(/[^A-Za-z0-9_]/g, '_')}.json`);
-      fs.writeFileSync(file, text);
-      const parsed = tryParseJson(text);
-      dumps[k] = {
-        file,
-        bytes: text.length,
-        topKeys: parsed === undefined ? [] : topKeys(parsed),
-        keyPaths: parsed === undefined ? {} : findKeyPaths(parsed, PATTERNS, { maxHits: 12, maxNodes: 300000 }),
-      };
-    } catch (e) {
-      dumps[k] = { error: String(e) };
-    }
-  }
-  return { globals, dumps };
+interface ProbeResult {
+  page: PageInfo;
+  items: SniffedItem[];
+  html: string | null;
+  domImages: DomImage[];
 }
 
-async function probePage(ctx: import('playwright').BrowserContext, url: string, label: string): Promise<PageProbe> {
+async function probePage(ctx: BrowserContext, url: string): Promise<ProbeResult> {
   const offerId = parseOfferId(url) ?? `x${Date.now() % 100000}`;
   const page = await ctx.newPage();
   const sniff = attachApiSniffer(page, API_HOSTS, JSONP_HOSTS);
@@ -148,94 +108,109 @@ async function probePage(ctx: import('playwright').BrowserContext, url: string, 
     return null;
   });
   await sleep(5000);
-  // 滚一下触发懒加载
-  await page.mouse.wheel(0, 1500).catch(() => undefined);
+  // 滚两下触发懒加载（主图轮播、详情区）
+  await page.mouse.wheel(0, 1200).catch(() => undefined);
   await sleep(1500);
+  await page.mouse.wheel(0, 3000).catch(() => undefined);
+  await sleep(2500);
   const title = await page.title().catch(() => '');
   const finalUrl = page.url();
   await sniff.flush();
   sniff.detach();
 
+  // DOM 里真正渲染出来的大图（naturalWidth ≥ 200）：主图轮播一般都在这里
+  const domImages = await page
+    .evaluate(() =>
+      Array.from(document.images)
+        .map((i) => ({ src: i.currentSrc || i.src, w: i.naturalWidth, h: i.naturalHeight, alt: i.alt || undefined }))
+        .filter((x) => x.w >= 200 && x.h >= 200 && x.src)
+        .slice(0, 80) as DomImage[],
+    )
+    .catch(() => [] as DomImage[]);
+
+  // iframe：1688 的详情描述常放在 iframe 里，单独存一份
+  const iframes: PageInfo['iframes'] = [];
+  const frames = page.frames().filter((f) => f !== page.mainFrame());
+  for (const [i, f] of frames.slice(0, 6).entries()) {
+    const u = f.url();
+    if (!/^https?:/.test(u)) continue;
+    const content = await f.content().catch(() => '');
+    const rec = { url: u, htmlBytes: content.length, imgTags: countImgTags(content) } as PageInfo['iframes'][number];
+    if (content.length > 200) {
+      try {
+        fs.mkdirSync(DIR.html, { recursive: true });
+        rec.file = path.join(DIR.html, `${stamp()}-pc-${offerId}-frame${i}.html`);
+        fs.writeFileSync(rec.file, content);
+      } catch {
+        rec.file = undefined;
+      }
+    }
+    iframes.push(rec);
+  }
+
   fs.mkdirSync(DIR.screens, { recursive: true });
   let screenshot: string | null = null;
   try {
-    screenshot = path.join(DIR.screens, `${stamp()}-${label}-${offerId}.png`);
+    screenshot = path.join(DIR.screens, `${stamp()}-pc-${offerId}.png`);
     await page.screenshot({ path: screenshot, timeout: 15000 });
   } catch {
     screenshot = null;
   }
+  let html: string | null = null;
   let htmlFile: string | null = null;
   try {
-    const html = await page.content();
+    html = await page.content();
     fs.mkdirSync(DIR.html, { recursive: true });
-    htmlFile = path.join(DIR.html, `${stamp()}-${label}-${offerId}.html`);
+    htmlFile = path.join(DIR.html, `${stamp()}-pc-${offerId}.html`);
     fs.writeFileSync(htmlFile, html);
   } catch {
-    htmlFile = null;
+    html = null;
   }
-
-  const { globals, dumps } = await dumpGlobals(page, offerId);
-  const api = summarizeApi(sniff.items);
   await page.close().catch(() => undefined);
 
-  return {
+  const items: SniffedItem[] = sniff.items;
+  const bodyFile = writeBodies(offerId, items);
+  const info: PageInfo = {
     inputUrl: url,
-    offerId: parseOfferId(url),
+    offerId,
     finalUrl,
     title,
     status: resp?.status() ?? null,
-    looksLikeCaptcha: /_____tmd_____|punish|captcha|滑动验证|security-check/i.test(finalUrl + ' ' + title),
+    looksLikeCaptcha: /_____tmd_____|punish|captcha|滑动验证|security-check|login\.taobao|login\.1688/i.test(finalUrl + ' ' + title),
     screenshot,
     htmlFile,
-    globals,
-    dumps,
-    api,
+    bodyFile,
+    iframes,
+    loadedImages: sniff.imageUrls.length,
+    apiCount: items.length,
+    apiErrors: items.filter((i) => i.error).map((i) => `${i.url.slice(0, 80)}: ${i.error}`),
   };
+  return { page: info, items, html, domImages };
 }
 
-function hasData(p: PageProbe): boolean {
-  const dumpHit = Object.values(p.dumps).some((d) => 'keyPaths' in d && (d.keyPaths.sku?.length || d.keyPaths.price?.length));
-  const apiHit = p.api.some((a) => a.keyPaths.sku?.length || a.keyPaths.price?.length);
-  return dumpHit || apiHit;
-}
-
-function printProbe(label: string, p: PageProbe): void {
-  say(`\n  [${label}] ${p.inputUrl}`);
-  say(`      标题: ${p.title || '(无)'}   状态: ${p.status ?? '?'}   ${p.looksLikeCaptcha ? '⚠ 疑似验证码/风控页' : ''}`);
-  const gk = Object.entries(p.globals).sort((a, b) => b[1] - a[1]).slice(0, 6);
-  say(`      页面全局变量候选: ${gk.length ? gk.map(([k, v]) => `${k}(${v < 0 ? '不可序列化' : formatBytes(v)})`).join(', ') : '无'}`);
-  for (const [k, d] of Object.entries(p.dumps)) {
-    if (!('keyPaths' in d)) {
-      say(`      ${k}: 无法导出 (${d.error.slice(0, 60)})`);
-      continue;
-    }
-    say(`      ${k}: 已导出 ${formatBytes(d.bytes)} → ${path.basename(d.file)}`);
-    for (const [name, paths] of Object.entries(d.keyPaths)) {
-      if (paths.length) say(`          ${name.padEnd(9)} ${paths.slice(0, 4).join('  ')}${paths.length > 4 ? `  …+${paths.length - 4}` : ''}`);
-    }
-  }
-  const withData = p.api.filter((a) => Object.values(a.keyPaths).some((v) => v.length));
-  say(`      接口响应: ${p.api.length} 个，其中含商品字段的 ${withData.length} 个`);
-  for (const a of withData.slice(0, 5)) {
-    say(`          ${a.url.replace(/^https?:\/\//, '').slice(0, 90)}  [${a.status}] ${a.size ? formatBytes(a.size) : ''}`);
-    for (const [name, paths] of Object.entries(a.keyPaths)) {
-      if (paths.length) say(`              ${name.padEnd(9)} ${paths.slice(0, 3).join('  ')}${paths.length > 3 ? `  …+${paths.length - 3}` : ''}`);
-    }
-  }
+function printPage(p: PageInfo): void {
+  say(`\n  [${p.offerId}] ${p.finalUrl}`);
+  say(`      标题: ${p.title || '(无)'}   HTTP ${p.status ?? '?'}   ${p.looksLikeCaptcha ? '⚠ 疑似验证码/登录页' : ''}`);
+  say(`      接口 ${p.apiCount} 个，加载图片 ${p.loadedImages} 张，iframe ${p.iframes.length} 个${p.apiErrors.length ? `，读取失败 ${p.apiErrors.length} 个` : ''}`);
+  for (const f of p.iframes) say(`      iframe: ${f.url.replace(/^https?:\/\//, '').slice(0, 90)}  ${formatBytes(f.htmlBytes)}  <img×${f.imgTags}`);
+  say(`      截图: ${p.screenshot ? path.basename(p.screenshot) : '(失败)'}   HTML: ${p.htmlFile ? path.basename(p.htmlFile) : '(失败)'}`);
+  say(`      接口正文（本地）: ${path.basename(p.bodyFile!)}`);
 }
 
 /**
- * V0：1688 数据源探测。
- * 打开 1~3 个详情页（PC + wap），导出页面全局数据与接口响应，定位 SKU/价格/图片/详情/运费的字段路径。
+ * V0：1688 数据源探测（第二版）。
+ * 打开 1~3 个详情页，把页面上所有接口的完整响应正文落盘，再自动分析：
+ *   - 解析 queryOfferSkuSelectorModel → SKU / 阶梯价 / 起批量
+ *   - 在所有正文 + HTML 里按"值"找图片列表、详情 HTML、类目字段（不再按键名猜）
  */
 export async function v0Probe(): Promise<void> {
   rule('V0 1688 数据源探测');
-  say('目的：确认从 1688 详情页能拿到完整商品数据（SKU、阶梯价、起批量、图片、详情、运费），');
-  say('并定位每个字段在数据里的位置。不涉及任何拼多多操作。');
+  say('目的：确认从 1688 详情页能拿到完整商品数据（SKU、阶梯价、起批量、主图、详情图、类目、运费），');
+  say('并把每个字段在数据里的位置找出来。不涉及任何拼多多操作。');
   say('');
 
   const profile = ensureProfile('1688', 'main');
-  say(`启动浏览器（profile: 1688-main）...`);
+  say('启动浏览器（profile: 1688-main）...');
   const ctx = await launchProfile(profile.dir);
   try {
     const home = ctx.pages()[0] ?? (await ctx.newPage());
@@ -256,59 +231,38 @@ export async function v0Probe(): Promise<void> {
       return;
     }
 
-    const pc: PageProbe[] = [];
-    const wap: PageProbe[] = [];
+    const offers: V0Report['offers'] = [];
     for (const url of picked) {
-      const id = parseOfferId(url)!;
-      say(`\n打开 PC 页 ${url}`);
-      pc.push(await probePage(ctx, url, 'pc'));
-      const wapUrl = `https://m.1688.com/offer/${id}.html`;
-      say(`打开 wap 页 ${wapUrl}`);
-      wap.push(await probePage(ctx, wapUrl, 'wap'));
+      say(`\n打开 ${url}  （等 12 秒让接口和图片加载完）`);
+      const r = await probePage(ctx, url);
+      const analysis = analyze1688(r.items, r.html, r.page.offerId, r.domImages);
+      offers.push({ page: r.page, analysis, verdict: verdictOf(analysis) });
     }
 
-    const found: Record<string, boolean> = {};
-    for (const k of Object.keys(PATTERNS)) {
-      found[k] = [...pc, ...wap].some((p) =>
-        Object.values(p.dumps).some((d) => 'keyPaths' in d && d.keyPaths[k]?.length) || [...pc, ...wap].some((p) => p.api.some((a) => a.keyPaths[k]?.length)),
-      );
-    }
     const notes: string[] = [];
-    if (pc.some((p) => p.looksLikeCaptcha)) notes.push('PC 页出现疑似验证码/风控页，建议登录后重试或放慢节奏');
-    if (!found.sku) notes.push('没有定位到 SKU 字段——可能数据在未导出的变量里，或需要登录');
-    if (!found.tier) notes.push('没有定位到阶梯价/起批量字段');
-    if (!found.detail) notes.push('没有定位到详情字段');
+    if (offers.some((o) => o.page.looksLikeCaptcha)) notes.push('有页面像验证码/登录页，建议登录后重试');
+    if (offers.every((o) => !o.verdict.sku)) notes.push('一个 SKU 都没解析出来——看截图确认页面是否正常');
+    if (offers.every((o) => !o.verdict.mainImageCandidates.length)) notes.push('主图列表未定位');
+    if (offers.every((o) => !o.verdict.detailCandidates.length)) notes.push('详情图未定位');
+    if (offers.every((o) => !o.verdict.categoryCandidates.length)) notes.push('商品类目未定位');
 
-    const report: V0Report = {
-      kind: 'v0-1688',
-      version: 1,
-      createdAt: new Date().toISOString(),
-      profile: profile.name,
-      pc,
-      wap,
-      verdict: {
-        pcGlobalsWithData: pc.flatMap((p) => Object.entries(p.dumps).filter(([, d]) => 'keyPaths' in d).map(([k]) => k)),
-        pcApiWithData: pc.flatMap((p) => p.api.filter((a) => Object.values(a.keyPaths).some((v) => v.length)).map((a) => a.url)),
-        wapApiWithData: wap.flatMap((p) => p.api.filter((a) => Object.values(a.keyPaths).some((v) => v.length)).map((a) => a.url)),
-        found,
-        notes,
-      },
-    };
-    const apiCapturePath = writeCapture(`v0-api-${stamp()}`, { pc: pc.map((p) => ({ url: p.inputUrl, api: p.api })), wap: wap.map((p) => ({ url: p.inputUrl, api: p.api })) });
+    const report: V0Report = { kind: 'v0-1688', version: 2, createdAt: new Date().toISOString(), profile: profile.name, offers, notes };
     const reportPath = writeReport('v0-1688', report);
 
     rule('V0 结果');
-    pc.forEach((p) => printProbe('PC', p));
-    wap.forEach((p) => printProbe('WAP', p));
+    for (const o of offers) {
+      printPage(o.page);
+      printAnalysis(o.analysis, o.analysis.html?.domImageCount ?? 0);
+      const v = o.verdict;
+      say(`\n  ⇒ SKU ${v.sku ? '✓' : '✗'}(${v.skuCount})   主图 ${v.mainImageCandidates.length ? '✓' : '✗'}   详情 ${v.detailCandidates.length ? '✓' : '✗'}   类目 ${v.categoryCandidates.length ? '✓' : '✗'}`);
+    }
     say('');
-    say('字段定位汇总:');
-    for (const [k, v] of Object.entries(found)) say(`  ${v ? '✓' : '✗'} ${k}`);
+    say('━━ 汇总 ━━');
     for (const n of notes) say(`  ! ${n}`);
+    say(`  摘要报告（发给我）: ${reportPath}`);
+    say(`  接口完整正文: ${offers.map((o) => path.basename(o.page.bodyFile!)).join(', ')}（在 captures/，本地；需要时用 [5] 打包）`);
     say('');
-    say(`接口响应汇总（本地）: ${apiCapturePath}`);
-    say(`摘要报告（发给我）  : ${reportPath}`);
-    say('');
-    say(`数据是否够用: ${[...pc, ...wap].some(hasData) ? '✓ 至少有一个来源拿到了商品数据' : '✗ 没拿到，看截图和报告'}`);
+    say('把 reports/ 下最新的 v0-1688-*.json 内容贴给我即可（太大就运行 [5] 导出诊断包发 zip）。');
   } finally {
     await ctx.close().catch(() => undefined);
   }

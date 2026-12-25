@@ -75,7 +75,12 @@ export interface RedactOptions {
   maxArray?: number;
   maxDepth?: number;
   maxString?: number;
+  /** 额外把登录者身份 id（buyerId / memberId / loginId …）替换掉；V0 落盘 1688 响应正文时用 */
+  identities?: boolean;
 }
+
+/** 身份类字段：值本身不是凭据，但能对应到具体账号 */
+const IDENTITY_KEY = /^(userId|buyerId|buyerUserId|loginUserId|memberId|loginId|havanaId|wangwangId|openid|unionId|encryptedUserId|openUserId)$/i;
 
 export function redactJson(v: unknown, opts: RedactOptions = {}): unknown {
   const maxDepth = opts.full ? 60 : (opts.maxDepth ?? 12);
@@ -93,7 +98,9 @@ export function redactJson(v: unknown, opts: RedactOptions = {}): unknown {
     if (v && typeof v === 'object') {
       const out: Record<string, unknown> = {};
       for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-        out[k] = typeof x === 'string' && SENSITIVE_KEY.test(k) ? `<redacted len=${x.length}>` : walk(x, depth + 1);
+        if (typeof x === 'string' && SENSITIVE_KEY.test(k)) out[k] = `<redacted len=${x.length}>`;
+        else if (opts.identities && (typeof x === 'string' || typeof x === 'number') && IDENTITY_KEY.test(k)) out[k] = `<redacted>`;
+        else out[k] = walk(x, depth + 1);
       }
       return out;
     }
