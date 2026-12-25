@@ -6,7 +6,7 @@ import { redactHeaders, redactJson, redactUrl, summarizeMultipart } from './lib/
 import { buildSummary, classifyEntries } from './lib/summary';
 import type { CaptureFile, CapturedEntry } from './lib/capture';
 import { findKeyPaths } from './lib/jsonwalk';
-import { analyze1688, analyzeHtml, imageBase, parseSkuSelector, serviceNameOf, verdictOf } from './lib/alibaba1688';
+import { analyze1688, analyzeHtml, imageBase, isProductImageUrl, parseSkuSelector, serviceNameOf, splitSpecKey, verdictOf } from './lib/alibaba1688';
 import { parseOfferId, tryParseJson } from './lib/util';
 
 let failures = 0;
@@ -99,20 +99,25 @@ console.log('1688 解析 / 分析');
     ret: ['SUCCESS::调用成功'],
     data: {
       skuSelectorBizModel: {
-        skuProps: [{ propName: '型号', value: [{ name: 'HB', imageUrl: img('a') }, { name: '2B', imageUrl: img('b') }] }],
-        skuInfoMap: { HB: { price: '1.50', canBookCount: 999, skuId: 1, multiPrice: {} }, '2B': { price: '1.60', canBookCount: 500 } },
-        originalSkuInfoMap: { HB: { price: '1.80' }, '2B': { price: '1.80' } },
+        skuProps: [{ fid: 1, prop: '型号', value: [{ name: 'HB', imageUrl: img('a') }, { name: '2B', imageUrl: img('b') }] }, { fid: 2, prop: '包装', value: [{ name: '可选' }] }],
+        skuInfoMap: { 'HB&gt;可选': { price: '1.50', canBookCount: 999, skuId: 1, multiPrice: '1.10', specId: 's1' }, '2B&gt;可选': { price: '1.60', canBookCount: 500, skuId: 2, multiPrice: '1.20', specId: 's2' } },
+        originalSkuInfoMap: { 'HB&gt;可选': { price: '1.80' }, '2B&gt;可选': { price: '1.80' } },
+        skuPriceScale: '￥1.50-￥1.60',
         onePieceFreePostage: true,
         skuSelectorModel: {
-          tradeModel: { beginAmount: 2, mixModel: { mixAmount: 48 }, offerPriceModel: { currentPrices: [{ beginAmount: 2, price: '1.60' }, { beginAmount: 100, price: '1.40' }] } },
-          freightInfo: { unitWeight: 0.1 },
+          mainImageList: [{ fullPathImageURI: img('m1') }, { fullPathImageURI: img('m2') }],
+          tradeModel: { beginAmount: 2, minPrice: '1.10', maxPrice: '1.20', priceDisplay: '1.10-1.20', mixModel: { mixAmount: 48 }, offerPriceModel: { currentPrices: [{ beginAmount: 2, price: '1.60' }, { beginAmount: 100, price: '1.40' }] } },
+          freightInfo: { unitWeight: 0.1, deliveryFee: 'TEMPLATED', totalCost: 2.8 },
         },
       },
     },
   };
   const p = parseSkuSelector(skuResp, '123', 'T')!;
-  check('dims parsed', p.dims.length === 1 && p.dims[0]!.name === '型号' && p.dims[0]!.values.length === 2, JSON.stringify(p.dims));
-  check('skus parsed', p.skus.length === 2 && p.skus[0]!.price === 1.5 && p.skus[0]!.originalPrice === 1.8 && p.skus[0]!.stock === 999 && p.skus[0]!.skuId === 1, JSON.stringify(p.skus[0]));
+  check('dims parsed (prop)', p.dims.length === 2 && p.dims[0]!.name === '型号' && p.dims[0]!.values.length === 2 && p.dims[1]!.name === '包装', JSON.stringify(p.dims));
+  check('skus parsed', p.skus.length === 2 && p.skus[0]!.price === 1.5 && p.skus[0]!.originalPrice === 1.8 && p.skus[0]!.stock === 999 && p.skus[0]!.skuId === 1 && p.skus[0]!.multiPrice === 1.1 && p.skus[0]!.specId === 's1', JSON.stringify(p.skus[0]));
+  check('sku key split (&gt; / >)', p.skus[0]!.specs.join('|') === 'HB|可选' && p.skus[0]!.name === 'HB>可选' && splitSpecKey('a>b').length === 2, JSON.stringify(p.skus[0]!.specs));
+  check('main images from mainImageList', p.mainImages.length === 2 && p.mainImages[0] === img('m1'), JSON.stringify(p.mainImages));
+  check('price display / freight', p.priceDisplay === '1.10-1.20' && p.skuPriceScale === '￥1.50-￥1.60' && p.freight?.deliveryFee === 'TEMPLATED' && p.freight?.totalCost === 2.8 && p.tradePriceRange?.min === 1.1, JSON.stringify([p.priceDisplay, p.freight, p.tradePriceRange]));
   check('tiers / amounts', p.tiers.length === 2 && p.tiers[1]!.price === 1.4 && p.beginAmount === 2 && p.mixAmount === 48 && p.onePieceFreePostage === true, JSON.stringify(p.tiers));
   check('price range', p.priceRange?.min === 1.5 && p.priceRange?.max === 1.6, JSON.stringify(p.priceRange));
   const jsonp = `mtopjsonp1(${JSON.stringify(skuResp)})`;
@@ -129,15 +134,23 @@ console.log('1688 解析 / 分析');
     { url: 'https://h5api.m.1688.com/h5/mtop.1688.moga.pc.shopcard/1.0/?api=mtop.1688.moga.pc.shopcard', method: 'GET', status: 200, contentType: 'application/javascript', resourceType: 'script', text: `mtopjsonp2(${JSON.stringify({ data: { model: { mainCategoryName: '办公用品' } } })})` },
     { url: 'https://h5api.m.1688.com/h5/mtop.1688.wosc.queryOfferDetailModel/1.0/?api=mtop.1688.wosc.queryOfferDetailModel', method: 'GET', status: 200, contentType: 'application/json', resourceType: 'xhr', text: JSON.stringify({ data: { offerModel: { imageList: [img('c'), img('d'), img('e'), img('f')], catName: '中性笔', categoryId: 123456, subject: '测试笔', detailUrl: 'https://cbu01.alicdn.com/img/ibank/desc/x.html' } } }) },
     { url: 'https://detail.1688.com/offer/desc.html', method: 'GET', status: 200, contentType: 'text/html', resourceType: 'document', text: `<html><body><img src="${img('g')}"><img src="${img('h')}"><img src="${img('i')}"></body></html>` },
+    { url: 'https://h5api.m.1688.com/h5/mtop.1688.mmga.offerdetail.service/1.0/?api=mtop.1688.mmga.offerdetail.service', method: 'POST', status: 200, contentType: 'application/json', resourceType: 'xhr', postData: `data=${encodeURIComponent(JSON.stringify({ mmgaRequest: { serviceName: 'pcOdRateCardInfoMergeService' } }))}`, text: JSON.stringify({ data: { result: { model: { detailLink: 'https://air.1688.com/x.html', specAttrs: 'x', authentication: 'SGS', location: '浙江' } } } }) },
   ];
-  const a = analyze1688(items, '<html><head><title>测试笔 - 阿里巴巴</title></head><body></body></html>', '123', [{ src: img('c'), w: 790, h: 790 }]);
+  const context = { leafCategoryName: '铅笔', categoryId: 1033089, categoryPath: '文具 > 笔类 > 铅笔', description: `<p><img src="${img('d1')}"><img src="${img('d2')}"><img src="${img('d3')}"></p>`, imageList: [img('c1'), img('c2'), img('c3'), img('c4')] };
+  const a = analyze1688(items, '<html><head><title>测试笔 - 阿里巴巴</title></head><body></body></html>', '123', [{ src: img('c'), w: 790, h: 790 }], { context, priceTexts: ['¥1.10', '混批价'] });
   check('sku analysis present', a.sku?.skuCount === 2 && a.parsed?.skus.length === 2);
   check('image list candidate found', a.imageLists.some((c) => c.path === '$.data.offerModel.imageList' && c.count === 4 && !c.detailLike), JSON.stringify(a.imageLists));
   check('iframe html → detail candidate', a.detailCandidates.some((d) => d.kind === 'html' && d.path === '<html-body>'), JSON.stringify(a.detailCandidates));
   check('detailUrl flagged', a.detailCandidates.some((d) => d.kind === 'url' && d.path === '$.data.offerModel.detailUrl'));
   check('shop category flagged', a.categoryHits.find((c) => c.value === '办公用品')?.likelyShop === true, JSON.stringify(a.categoryHits));
-  check('product category not flagged', a.categoryHits.some((c) => c.value === '中性笔' && !c.likelyShop) && a.categoryHits.some((c) => c.value === '123456'), JSON.stringify(a.categoryHits));
-  check('apis sorted by image count', a.apis[0]?.api === 'mtop.1688.wosc.queryOfferDetailModel' && a.apis[0]?.imageUrls === 4, JSON.stringify(a.apis));
+  check('product category not flagged', a.categoryHits.some((c) => c.value === '中性笔' && !c.likelyShop) && a.categoryHits.some((c) => c.value === '123456') && a.categoryHits.some((c) => c.value === '铅笔' && c.path.endsWith('leafCategoryName')), JSON.stringify(a.categoryHits));
+  check('category false positives excluded', !a.categoryHits.some((c) => /specAttrs|authentication|location/.test(c.path)), JSON.stringify(a.categoryHits));
+  check('detailLink not a detail candidate', !a.detailCandidates.some((d) => d.path.endsWith('detailLink')), JSON.stringify(a.detailCandidates));
+  check('context description → detail html', a.detailCandidates.some((d) => d.kind === 'html' && d.api === 'window://context' && d.path === '$.description'), JSON.stringify(a.detailCandidates));
+  check('context imageList is a product image list', a.imageLists.some((c) => c.api === 'window://context' && c.path === '$.imageList' && c.productImages === 4), JSON.stringify(a.imageLists));
+  check('product image url filter', isProductImageUrl(img('a')) && !isProductImageUrl('https://img.alicdn.com/imgextra/i4/x.png'));
+  check('price texts kept', a.priceTexts?.[0] === '¥1.10');
+  check('apis sorted by product images', a.apis[0]?.api === 'window://context' && a.apis[0]?.productImages === 7, JSON.stringify(a.apis.map((x) => [x.api, x.productImages])));
   check('dom images attached', a.html?.domImageCount === 1 && a.html?.title === '测试笔 - 阿里巴巴');
   const v = verdictOf(a);
   check('verdict all located', v.sku && v.mainImageCandidates.length > 0 && v.detailCandidates.length > 0 && v.categoryCandidates.length > 0, JSON.stringify(v));
